@@ -172,15 +172,27 @@ static const wl_callback_listener callback_listener = {
     callback_done
 };
 
+/* Wait until the registry roundtrip has delivered the android_wlegl
+ * global. wl_display_dispatch_queue returns the number of events it
+ * dispatched, so a positive return is normal progress, not completion:
+ * stopping at the first non-zero dispatch can leave wlegl NULL if the
+ * globals arrive in several batches, and the window then crashes on its
+ * first present in wlbuffer_from_native_handle. */
+static bool wait_for_wlegl(WaylandDisplay *wdpy)
+{
+    int ret;
+    do {
+        ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
+    } while (ret >= 0 && !wdpy->wlegl);
+    return wdpy->wlegl != NULL;
+}
+
 void freeWaylandDisplay(WaylandDisplay *wdpy)
 {
-    int ret = 0;
     // We still have the sync callback on flight, wait for it to arrive
-    while (ret == 0 && !wdpy->wlegl) {
-        ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
-    }
-    assert(ret >= 0);
-    android_wlegl_destroy(wdpy->wlegl);
+    (void)wait_for_wlegl(wdpy);
+    if (wdpy->wlegl)
+        android_wlegl_destroy(wdpy->wlegl);
     wl_registry_destroy(wdpy->registry);
     wl_proxy_wrapper_destroy(wdpy->wl_dpy_wrapper);
     wl_event_queue_destroy(wdpy->queue);
@@ -322,7 +334,6 @@ static VkResult waylandws_vkCreateWaylandSurfaceKHR(VkInstance instance,
     WaylandDisplay *wdpy = new WaylandDisplay;
     WaylandNativeWindow *win;
     struct wl_egl_window *window;
-    int ret;
 
     HYBRIS_TRACE_BEGIN("hybris-vulkan", "vkCreateWaylandSurfaceKHR", "");
 
@@ -342,11 +353,14 @@ static VkResult waylandws_vkCreateWaylandSurfaceKHR(VkInstance instance,
     wl_callback *cb = wl_display_sync(wdpy->wl_dpy_wrapper);
     wl_callback_add_listener(cb, &callback_listener, wdpy);
 
-    ret = 0;
-    while (ret == 0 && !wdpy->wlegl) {
-        ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
+    if (!wait_for_wlegl(wdpy)) {
+        fprintf(stderr, "Fatal: failed to bind the android_wlegl global!\n");
+        wl_registry_destroy(wdpy->registry);
+        wl_proxy_wrapper_destroy(wdpy->wl_dpy_wrapper);
+        wl_event_queue_destroy(wdpy->queue);
+        delete wdpy;
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
-    assert(ret >= 0);
 
     window = wl_egl_window_create(pCreateInfo->surface, 1, 1);
 
