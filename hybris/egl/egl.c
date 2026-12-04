@@ -190,7 +190,44 @@ void hybris_egl_display_release_mappings(void)
 	}
 }
 
-static const char * _defaultEglPlatform()
+/* TAWC: is a shared object already mapped into this process? RTLD_NOLOAD
+ * does not load it; the handle is only used as a presence probe. */
+static int _egl_lib_loaded(const char *soname)
+{
+	void *h = dlopen(soname, RTLD_NOLOAD | RTLD_LAZY);
+	if (h) {
+		dlclose(h);
+		return 1;
+	}
+	return 0;
+}
+
+/* TAWC: "auto" platform selection.
+ *
+ * eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR) already selects x11, but
+ * standard X11 EGL clients (es2gears_x11, glmark2-x11, EGLUT-based
+ * apps) call eglGetDisplay(XlibDisplay*) instead. TAWC's default env
+ * used to force the wayland platform for every libhybris spawn, so
+ * those clients had libhybris cast the Xlib Display* to wl_display*
+ * and crashed in wl_display_get_registry.
+ *
+ * Pick by which client library the process already has mapped, never
+ * by dereferencing display_id (it may be a foreign pointer):
+ *   - X11 loaded, wayland-client not loaded  -> x11
+ *   - anything else                          -> wayland
+ * A Wayland-linked process that renders through X11 stays ambiguous
+ * and can override with HYBRIS_EGLPLATFORM=x11 per entry.
+ */
+static const char *_resolve_auto_platform(EGLNativeDisplayType display_id)
+{
+	if (display_id != NULL &&
+	    _egl_lib_loaded("libX11.so.6") &&
+	    !_egl_lib_loaded("libwayland-client.so.0"))
+		return "x11";
+	return "wayland";
+}
+
+static const char * _defaultEglPlatform(EGLNativeDisplayType display_id)
 {
 	char *egl_platform;
 
@@ -203,7 +240,10 @@ static const char * _defaultEglPlatform()
 
 	// The env variables may be defined yet empty
 	if (egl_platform == NULL || strcmp(egl_platform, "") == 0)
-		egl_platform = DEFAULT_EGL_PLATFORM;
+		return DEFAULT_EGL_PLATFORM;
+
+	if (strcmp(egl_platform, "auto") == 0)
+		return _resolve_auto_platform(display_id);
 
 	return egl_platform;
 }
@@ -228,7 +268,7 @@ EGLDisplay __eglHybrisGetPlatformDisplayCommon(EGLenum platform,
 	const char * hybris_ws;
 	switch (platform) {
 		case EGL_NONE:
-			hybris_ws = _defaultEglPlatform();
+			hybris_ws = _defaultEglPlatform(display_id);
 			break;
 
 		case EGL_PLATFORM_ANDROID_KHR:

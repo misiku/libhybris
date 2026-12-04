@@ -88,10 +88,18 @@ EGLBoolean ws_init(const char * egl_platform)
 	if (wsmod==NULL)
 	{
 		fprintf(stderr, "ERROR: %s\n\t%s\n", ws_lib_path, dlerror());
-		assert(0);
+		pthread_mutex_unlock(&mutex);
+		return EGL_FALSE;
 	}
 	ws = dlsym(wsmod, "ws_module_info");
-	assert(ws != NULL);
+	if (ws == NULL)
+	{
+		fprintf(stderr, "ERROR: %s has no ws_module_info\n", ws_lib_path);
+		dlclose(wsmod);
+		wsmod = NULL;
+		pthread_mutex_unlock(&mutex);
+		return EGL_FALSE;
+	}
 	ws->init_module(&hybris_egl_interface);
 
 	// Keep the name of chosen ws so that future calls can check.
