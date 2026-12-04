@@ -19,7 +19,7 @@
 #ifndef LIBHYBRIS_X11_WINDOW_H
 #define LIBHYBRIS_X11_WINDOW_H
 
-#include "eglnativewindowbase.h"
+#include "nativewindowbase.h"
 
 #include <hybris/gralloc/gralloc.h>
 
@@ -54,7 +54,20 @@ public:
     uint32_t serial;
 };
 
-class X11NativeWindow : public EGLBaseNativeWindow
+/* How the window is driven.
+ *
+ * EGL: the swapchain is the X window; TAWC-DRI ConfigureNotify updates
+ *      the buffer-pool dimensions, and resize() is the EGL ws hook.
+ * Vulkan: the vendor driver owns the swapchain extent (it sets it via
+ *      perform(SET_BUFFERS_DIMENSIONS)); a ConfigureNotify updates only
+ *      the X-window size reported by queryWindowSize(), so a live
+ *      swapchain's pool is never reallocated underneath the driver. */
+enum X11WindowMode {
+    X11_WINDOW_EGL = 0,
+    X11_WINDOW_VULKAN = 1,
+};
+
+class X11NativeWindow : public BaseNativeWindow
 {
 public:
     X11NativeWindow(xcb_connection_t *conn,
@@ -62,12 +75,18 @@ public:
                     uint8_t tawc_dri_opcode,
                     unsigned int width,
                     unsigned int height,
-                    bool server_v03);
+                    bool server_v03,
+                    enum X11WindowMode mode = X11_WINDOW_EGL);
     ~X11NativeWindow();
 
-    void prepareSwap(EGLint *damage_rects, EGLint damage_n_rects);
+    void prepareSwap(int *damage_rects, int damage_n_rects);
     void finishSwap();
     void resize(unsigned int width, unsigned int height);
+
+    /* Authoritative X-window size for Vulkan surface capabilities:
+     * drains TAWC-DRI ConfigureNotify events, then asks the server for
+     * the current geometry (falls back to the cached value). */
+    void queryWindowSize(unsigned int *width, unsigned int *height);
 
     virtual int setSwapInterval(int interval);
 
@@ -111,8 +130,15 @@ private:
     std::list<X11NativeWindowBuffer *> m_bufList;
     std::deque<X11NativeWindowBuffer *> m_queue;
 
+    /* Buffer-pool / driver allocation extent. */
     int m_width;
     int m_height;
+    /* Current X-window size (geometry / ConfigureNotify). In EGL mode
+     * this tracks m_width/m_height; in Vulkan mode it is the value
+     * surface capabilities report. */
+    int m_window_width;
+    int m_window_height;
+    enum X11WindowMode m_mode;
     int m_format;
     uint64_t m_usage;
     int m_swap_interval;

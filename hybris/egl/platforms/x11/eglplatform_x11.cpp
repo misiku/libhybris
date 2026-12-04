@@ -37,11 +37,9 @@ extern "C" {
 #include <xcb/xcbext.h>
 }
 
-#include <sys/uio.h>
-
 #include <hybris/gralloc/gralloc.h>
 #include "x11_window.h"
-#include "tawc_dri_protocol.h"
+#include "tawc_dri_probe.h"
 #include "logging.h"
 
 struct X11Display {
@@ -131,60 +129,21 @@ extern "C" void x11ws_eglInitialized(_EGLDisplay *dpy)
     if (xdisp->init_count++ > 0)
         return;
 
-    /* Probe TAWC-DRI: QueryExtension to get the major opcode, then
-     * QueryVersion to confirm the server speaks our wire shape. */
-    xcb_query_extension_cookie_t qe_c =
-        xcb_query_extension(xdisp->conn,
-                            (uint16_t)strlen(TAWC_DRI_NAME),
-                            TAWC_DRI_NAME);
-    xcb_query_extension_reply_t *qe =
-        xcb_query_extension_reply(xdisp->conn, qe_c, NULL);
-    if (!qe || !qe->present) {
+    /* Probe TAWC-DRI: QueryExtension for the major opcode, QueryVersion
+     * to confirm the server speaks our wire shape. */
+    struct tawc_dri_info info;
+    if (!tawc_dri_probe(xdisp->conn, &info)) {
         HYBRIS_ERROR("x11-platform: TAWC-DRI extension not advertised by "
                      "the X server. The libhybris X11 EGL platform requires "
                      "a tawc-patched Xwayland (see notes/xwayland.md).");
-        free(qe);
         return;
     }
-    xdisp->tawc_dri_opcode = qe->major_opcode;
+    xdisp->tawc_dri_opcode = info.opcode;
     xdisp->tawc_dri_present = true;
-    free(qe);
-
-    /* QueryVersion: gates the v0.3 features (PresentBuffer serial,
-     * SelectInput + XGE events). Both ends ship in the same APK so an
-     * old server is belt-and-braces — and the compat is two-way: a
-     * v0.3 server also accepts the 36-byte v0.2 PresentBuffer, so a
-     * failed/false probe degrades to the old lifecycle instead of a
-     * broken wire format. */
-    tawc_dri_query_version_req vq = {};
-    vq.length = sizeof(vq) / 4;
-    vq.major_version = TAWC_DRI_MAJOR;
-    vq.minor_version = TAWC_DRI_MINOR;
-    struct iovec iov[3];
-    iov[2].iov_base = &vq;
-    iov[2].iov_len  = sizeof(vq);
-    xcb_protocol_request_t vq_req = {};
-    vq_req.count  = 1;
-    vq_req.ext    = &tawc_dri_ext;
-    vq_req.opcode = X_TAWCDRI_QueryVersion;
-    vq_req.isvoid = 0;
-    unsigned int seq =
-        xcb_send_request(xdisp->conn, XCB_REQUEST_CHECKED, &iov[2], &vq_req);
-    xcb_generic_error_t *err = NULL;
-    tawc_dri_query_version_reply *vr = (tawc_dri_query_version_reply *)
-        xcb_wait_for_reply(xdisp->conn, seq, &err);
-    if (vr) {
-        xdisp->tawc_dri_v03 =
-            vr->major_version == TAWC_DRI_MAJOR && vr->minor_version >= 3;
-        if (!xdisp->tawc_dri_v03)
-            HYBRIS_WARN("x11-platform: TAWC-DRI %u.%u server (< 0.3): no "
-                        "resize events, falling back to round-robin buffers",
-                        vr->major_version, vr->minor_version);
-        free(vr);
-    } else {
-        HYBRIS_ERROR("x11-platform: TAWC-DRI QueryVersion failed");
-        free(err);
-    }
+    xdisp->tawc_dri_v03 = info.server_v03;
+    if (!info.server_v03)
+        HYBRIS_WARN("x11-platform: TAWC-DRI server < 0.3: no resize "
+                    "events, falling back to round-robin buffers");
 }
 
 extern "C" void x11ws_Terminate(_EGLDisplay *dpy)
