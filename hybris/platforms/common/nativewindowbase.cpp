@@ -25,11 +25,34 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include <system/window.h>
 #include <system/graphics.h>
 #include <hardware/gralloc.h>
 #include "support.h"
 #include <stdarg.h>
+
+int tawc_win_trace_enabled()
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = getenv("TAWC_VK_TRACE") != NULL;
+	return enabled;
+}
+
+void tawc_win_trace(const char *fmt, ...)
+{
+	va_list ap;
+	if (!tawc_win_trace_enabled())
+		return;
+	fprintf(stderr, "TAWC_WIN_TRACE[%lu]: ", (unsigned long)pthread_self());
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	fflush(stderr);
+}
 
 #if ANDROID_VERSION_MAJOR>=4 && ANDROID_VERSION_MINOR>=2 || ANDROID_VERSION_MAJOR>=5
 extern "C" {
@@ -350,6 +373,11 @@ int BaseNativeWindow::_query(const struct ANativeWindow* window, int what, int* 
 {
 	TRACE("window:%p %i %s %p", window, what, _native_query_operation(what), value);
 	const BaseNativeWindow* self=static_cast<const BaseNativeWindow*>(window);
+	if (tawc_win_trace_enabled())
+		tawc_win_trace("query %s(%d) win=%p w=%u h=%u fmt=%d usage=0x%llx",
+			_native_query_operation(what), what, window,
+			self->width(), self->height(), self->format(),
+			(unsigned long long)self->getUsage());
 	switch (what) {
 		case NATIVE_WINDOW_WIDTH:
 			*value = self->width();
@@ -422,12 +450,18 @@ int BaseNativeWindow::_perform(struct ANativeWindow* window, int operation, ... 
 
 	// FIXME
 	TRACE("operation = %s (%i)", _native_window_operation(operation), operation);
+	if (tawc_win_trace_enabled())
+		tawc_win_trace("perform %s(%d) win=%p",
+			_native_window_operation(operation), operation, window);
 	switch(operation) {
 	case NATIVE_WINDOW_SET_USAGE                 : //  0,
 	{
 		uint64_t usage = va_arg(args, uint32_t);
 		va_end(args);
-		return self->setUsage(usage);
+		int rc = self->setUsage(usage);
+		tawc_win_trace("  SET_USAGE usage=0x%llx -> %d",
+			(unsigned long long)usage, rc);
+		return rc;
 	}
 	case NATIVE_WINDOW_CONNECT                   : //  1,   /* deprecated */
 		TRACE("connect");
@@ -443,7 +477,9 @@ int BaseNativeWindow::_perform(struct ANativeWindow* window, int operation, ... 
 		int cnt = va_arg(args, int);
 		TRACE("set buffer count %i", cnt);
 		va_end(args);
-		return self->setBufferCount(cnt);
+		int rc = self->setBufferCount(cnt);
+		tawc_win_trace("  SET_BUFFER_COUNT cnt=%d -> %d", cnt, rc);
+		return rc;
 		break;
 	}
 	case NATIVE_WINDOW_SET_BUFFERS_GEOMETRY      : //  5,   /* deprecated */
@@ -460,13 +496,17 @@ int BaseNativeWindow::_perform(struct ANativeWindow* window, int operation, ... 
 		int width  = va_arg(args, int);
 		int height = va_arg(args, int);
 		va_end(args);
-		return self->setBuffersDimensions(width, height);
+		int rc = self->setBuffersDimensions(width, height);
+		tawc_win_trace("  SET_BUFFERS_DIMENSIONS %dx%d -> %d", width, height, rc);
+		return rc;
 	}
 	case NATIVE_WINDOW_SET_BUFFERS_FORMAT        : //  9,
 	{
 		int format = va_arg(args, int);
 		va_end(args);
-		return self->setBuffersFormat(format);
+		int rc = self->setBuffersFormat(format);
+		tawc_win_trace("  SET_BUFFERS_FORMAT fmt=%d -> %d", format, rc);
+		return rc;
 	}
 	case NATIVE_WINDOW_SET_SCALING_MODE          : // 10,   /* private */
 		TRACE("set scaling mode");
@@ -497,7 +537,10 @@ int BaseNativeWindow::_perform(struct ANativeWindow* window, int operation, ... 
 		TRACE("set usage 64");
 		uint64_t usage = va_arg(args, uint64_t);
 		va_end(args);
-		return self->setUsage(usage);
+		int rc = self->setUsage(usage);
+		tawc_win_trace("  SET_USAGE64 usage=0x%llx -> %d",
+			(unsigned long long)usage, rc);
+		return rc;
 		break;
 	}
 	case NATIVE_WINDOW_GET_CONSUMER_USAGE64      : // 31,

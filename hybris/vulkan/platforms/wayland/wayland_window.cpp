@@ -82,6 +82,10 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
     lock();
     readQueue(false);
 
+    tawc_win_trace("dequeue win=%dx%d fmt=%d usage=0x%llx free=%d bufs=%zu",
+                   m_width, m_height, m_format, (unsigned long long)m_usage,
+                   m_freeBufs, m_bufList.size());
+
     HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_wait_for_buffer", "");
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
@@ -132,6 +136,10 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
             wnb,m_window,
             wnb->width,m_width, wnb->height,m_height,
             wnb->format,m_format, wnb->usage, m_usage);
+        tawc_win_trace("  realloc %dx%d fmt=%d usage=0x%llx -> %dx%d fmt=%d usage=0x%llx",
+                       wnb->width, wnb->height, wnb->format,
+                       (unsigned long long)wnb->usage, m_width, m_height,
+                       m_format, (unsigned long long)m_usage);
         destroyBuffer(wnb);
         m_bufList.erase(it);
         wnb = addBuffer();
@@ -140,6 +148,10 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
     wnb->busy = 1;
     *buffer = wnb;
     --m_freeBufs;
+
+    tawc_win_trace("dequeue -> buf=%p %dx%d stride=%u fmt=%d usage=0x%llx free=%d",
+                   (void *)wnb, wnb->width, wnb->height, wnb->stride,
+                   wnb->format, (unsigned long long)wnb->usage, m_freeBufs);
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
     HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_gotBuffer", "-%p", wnb);
@@ -308,6 +320,11 @@ int WaylandNativeWindow::queueBuffer(BaseNativeWindowBuffer* buffer, int fenceFd
 
     HYBRIS_TRACE_BEGIN("wayland-platform", "queueBuffer", "-%p", wnb);
     lock();
+
+    tawc_win_trace("queue buf=%p %dx%d stride=%u fmt=%d usage=0x%llx busy=%d fence=%d",
+                   (void *)wnb, wnb->width, wnb->height, wnb->stride,
+                   wnb->format, (unsigned long long)wnb->usage, wnb->busy,
+                   fenceFd);
 
     if (debugenvchecked == 0)
     {

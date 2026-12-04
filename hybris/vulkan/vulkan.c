@@ -23,6 +23,9 @@
 
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -196,8 +199,15 @@ VkBool32 vkGetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalD
 }
 #endif
 
+static int tawc_vk_trace_enabled(void);
+
 PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* pName)
 {
+    if (getenv("TAWC_VK_TRACE") &&
+        (!strcmp(pName, "vkGetInstanceProcAddr") || !strcmp(pName, "vkGetDeviceProcAddr") ||
+         !strcmp(pName, "vkQueueSubmit") || !strcmp(pName, "vkQueuePresentKHR") ||
+         !strcmp(pName, "vkGetSwapchainImagesKHR") || !strcmp(pName, "vkAcquireNextImageKHR")))
+        fprintf(stderr, "TAWC_GIPA %s inst=%p\n", pName, (void *)(uintptr_t)instance);
     if (_vkGetInstanceProcAddr == NULL) {
         HYBRIS_DLSYSM(vulkan, &_vkGetInstanceProcAddr, "vkGetInstanceProcAddr");
     }
@@ -233,6 +243,20 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* pName)
         return (PFN_vkVoidFunction)vkGetPhysicalDeviceSurfaceCapabilities2KHR;
     } else if (!strcmp(pName, "vkCreateSwapchainKHR")) {
         return (PFN_vkVoidFunction)vkCreateSwapchainKHR;
+    } else if (!strcmp(pName, "vkDestroySwapchainKHR") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkDestroySwapchainKHR;
+    } else if (!strcmp(pName, "vkGetSwapchainImagesKHR") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkGetSwapchainImagesKHR;
+    } else if (!strcmp(pName, "vkAcquireNextImageKHR") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkAcquireNextImageKHR;
+    } else if (!strcmp(pName, "vkQueuePresentKHR") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkQueuePresentKHR;
+    } else if (!strcmp(pName, "vkQueueSubmit") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkQueueSubmit;
+    } else if (!strcmp(pName, "vkQueueSubmit2") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkQueueSubmit2;
+    } else if (!strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") && tawc_vk_trace_enabled()) {
+        return (PFN_vkVoidFunction)vkGetPhysicalDeviceSurfaceFormatsKHR;
     } else if (!strcmp(pName, "vkGetDeviceProcAddr")) {
         return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
 #endif
@@ -246,14 +270,43 @@ static PFN_vkVoidFunction (*_real_vkGetDeviceProcAddr)(VkDevice device, const ch
 
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char* pName)
 {
+    if (getenv("TAWC_VK_TRACE") &&
+        (!strcmp(pName, "vkGetInstanceProcAddr") || !strcmp(pName, "vkGetDeviceProcAddr") ||
+         !strcmp(pName, "vkQueueSubmit") || !strcmp(pName, "vkQueuePresentKHR") ||
+         !strcmp(pName, "vkGetSwapchainImagesKHR") || !strcmp(pName, "vkAcquireNextImageKHR")))
+        fprintf(stderr, "TAWC_GDPA %s dev=%p\n", pName, (void *)(uintptr_t)device);
     if (!_real_vkGetDeviceProcAddr) {
         if (!vulkan_handle) _init_androidvulkan();
         _real_vkGetDeviceProcAddr = (PFN_vkVoidFunction (*)(VkDevice, const char*))
             android_dlsym(vulkan_handle, "vkGetDeviceProcAddr");
     }
 
+    /* Apps commonly rebuild their device function table from the pointer
+     * returned for vkGetDeviceProcAddr itself. Returning the loader's
+     * version here would hand out an un-interposed dispatch for every
+     * swapchain entry point, skipping the wrappers above. */
+    if (!strcmp(pName, "vkGetDeviceProcAddr")) {
+        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+    }
+    if (!strcmp(pName, "vkGetInstanceProcAddr")) {
+        return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+    }
     if (!strcmp(pName, "vkCreateSwapchainKHR")) {
         return (PFN_vkVoidFunction)vkCreateSwapchainKHR;
+    }
+    if (tawc_vk_trace_enabled()) {
+        if (!strcmp(pName, "vkDestroySwapchainKHR"))
+            return (PFN_vkVoidFunction)vkDestroySwapchainKHR;
+        if (!strcmp(pName, "vkGetSwapchainImagesKHR"))
+            return (PFN_vkVoidFunction)vkGetSwapchainImagesKHR;
+        if (!strcmp(pName, "vkAcquireNextImageKHR"))
+            return (PFN_vkVoidFunction)vkAcquireNextImageKHR;
+        if (!strcmp(pName, "vkQueuePresentKHR"))
+            return (PFN_vkVoidFunction)vkQueuePresentKHR;
+        if (!strcmp(pName, "vkQueueSubmit"))
+            return (PFN_vkVoidFunction)vkQueueSubmit;
+        if (!strcmp(pName, "vkQueueSubmit2"))
+            return (PFN_vkVoidFunction)vkQueueSubmit2;
     }
 
     return _real_vkGetDeviceProcAddr(device, pName);
@@ -261,13 +314,281 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char* pName)
 #else
 VULKAN_IDLOAD(vkGetDeviceProcAddr);
 #endif
+
+#if defined(WANT_WAYLAND) || defined(WANT_X11)
+/* ------------------------------------------------------------------ */
+/* TAWC_VK_TRACE: env-gated API tracing used to compare vkcube (native  */
+/* Vulkan) with Zink. Off by default; only logs, behaviour unchanged.   */
+/* ------------------------------------------------------------------ */
+static int tawc_vk_trace_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = getenv("TAWC_VK_TRACE") != NULL;
+    return enabled;
+}
+
+static void tawc_vk_trace(const char *fmt, ...)
+{
+    va_list ap;
+    if (!tawc_vk_trace_enabled())
+        return;
+    fprintf(stderr, "TAWC_VK_TRACE[%lu]: ", (unsigned long)pthread_self());
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static PFN_vkVoidFunction tawc_real_proc(const char *name, VkInstance instance, VkDevice device)
+{
+    PFN_vkVoidFunction p;
+    if (!vulkan_handle)
+        _init_androidvulkan();
+    if (vulkan_handle) {
+        p = (PFN_vkVoidFunction)android_dlsym(vulkan_handle, name);
+        if (p)
+            return p;
+    }
+    if (vulkan_handle && device) {
+        PFN_vkVoidFunction (*gdpa)(VkDevice, const char *) =
+            (PFN_vkVoidFunction (*)(VkDevice, const char *))
+                android_dlsym(vulkan_handle, "vkGetDeviceProcAddr");
+        if (gdpa) {
+            p = gdpa(device, name);
+            if (p)
+                return p;
+        }
+    }
+    if (_vkGetInstanceProcAddr)
+        return _vkGetInstanceProcAddr(instance, name);
+    return NULL;
+}
+
+static void tawc_trace_semaphores(const char *label, uint32_t count,
+                                  const VkSemaphore *sems)
+{
+    char buf[256];
+    size_t off = 0;
+    if (!tawc_vk_trace_enabled() || !count || !sems)
+        return;
+    for (uint32_t i = 0; i < count && i < 8 && off < sizeof(buf); i++)
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off, "%s%p",
+                                i ? "," : "", (void *)(uintptr_t)sems[i]);
+    tawc_vk_trace("%s count=%u {%s}", label, count, buf);
+}
+
+static const VkTimelineSemaphoreSubmitInfo *tawc_find_timeline(const void *pnext)
+{
+    const VkBaseInStructure *b = (const VkBaseInStructure *)pnext;
+    while (b) {
+        if (b->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+            return (const VkTimelineSemaphoreSubmitInfo *)b;
+        b = b->pNext;
+    }
+    return NULL;
+}
+
+static VkResult (*_tawc_real_vkQueueSubmit)(VkQueue, uint32_t,
+                                            const VkSubmitInfo *, VkFence);
+
+VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount,
+                       const VkSubmitInfo *pSubmits, VkFence fence)
+{
+    if (!_tawc_real_vkQueueSubmit)
+        _tawc_real_vkQueueSubmit = (VkResult (*)(VkQueue, uint32_t,
+                                                 const VkSubmitInfo *, VkFence))
+            tawc_real_proc("vkQueueSubmit", NULL, (VkDevice)NULL);
+    if (tawc_vk_trace_enabled()) {
+        tawc_vk_trace("vkQueueSubmit queue=%p submits=%u fence=%p",
+                      (void *)(uintptr_t)queue, submitCount, (void *)(uintptr_t)fence);
+        for (uint32_t i = 0; i < submitCount; i++) {
+            const VkSubmitInfo *si = &pSubmits[i];
+            tawc_vk_trace("  [%u] cmds=%u waits=%u signals=%u", i,
+                          si->commandBufferCount, si->waitSemaphoreCount,
+                          si->signalSemaphoreCount);
+            tawc_trace_semaphores("  wait", si->waitSemaphoreCount, si->pWaitSemaphores);
+            tawc_trace_semaphores("  signal", si->signalSemaphoreCount, si->pSignalSemaphores);
+            const VkTimelineSemaphoreSubmitInfo *ts = tawc_find_timeline(si->pNext);
+            if (ts) {
+                char wb[128] = "", sb[128] = "";
+                size_t wo = 0, so = 0;
+                for (uint32_t j = 0; ts->pWaitSemaphoreValues && j < si->waitSemaphoreCount && j < 8; j++)
+                    wo += (size_t)snprintf(wb + wo, sizeof(wb) - wo, "%s%llu",
+                                           j ? "," : "", (unsigned long long)ts->pWaitSemaphoreValues[j]);
+                for (uint32_t j = 0; ts->pSignalSemaphoreValues && j < si->signalSemaphoreCount && j < 8; j++)
+                    so += (size_t)snprintf(sb + so, sizeof(sb) - so, "%s%llu",
+                                           j ? "," : "", (unsigned long long)ts->pSignalSemaphoreValues[j]);
+                tawc_vk_trace("  timeline waits={%s} signals={%s}", wb, sb);
+            }
+        }
+    }
+    return _tawc_real_vkQueueSubmit ? _tawc_real_vkQueueSubmit(queue, submitCount, pSubmits, fence)
+                                    : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VkResult (*_tawc_real_vkQueueSubmit2)(VkQueue, uint32_t,
+                                             const VkSubmitInfo2 *, VkFence);
+
+VkResult vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
+                        const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+    if (!_tawc_real_vkQueueSubmit2)
+        _tawc_real_vkQueueSubmit2 = (VkResult (*)(VkQueue, uint32_t,
+                                                      const VkSubmitInfo2 *, VkFence))
+            tawc_real_proc("vkQueueSubmit2", NULL, (VkDevice)NULL);
+    if (tawc_vk_trace_enabled()) {
+        tawc_vk_trace("vkQueueSubmit2 queue=%p submits=%u fence=%p",
+                      (void *)(uintptr_t)queue, submitCount, (void *)(uintptr_t)fence);
+        for (uint32_t i = 0; i < submitCount; i++) {
+            const VkSubmitInfo2 *si = &pSubmits[i];
+            tawc_vk_trace("  [%u] cmds=%u waits=%u signals=%u", i,
+                          si->commandBufferInfoCount, si->waitSemaphoreInfoCount,
+                          si->signalSemaphoreInfoCount);
+            for (uint32_t j = 0; j < si->waitSemaphoreInfoCount && j < 8; j++)
+                tawc_vk_trace("  wait[%u] sem=%p value=%llu stage=0x%x", j,
+                              (void *)(uintptr_t)si->pWaitSemaphoreInfos[j].semaphore,
+                              (unsigned long long)si->pWaitSemaphoreInfos[j].value,
+                              (unsigned)si->pWaitSemaphoreInfos[j].stageMask);
+            for (uint32_t j = 0; j < si->signalSemaphoreInfoCount && j < 8; j++)
+                tawc_vk_trace("  signal[%u] sem=%p value=%llu stage=0x%x", j,
+                              (void *)(uintptr_t)si->pSignalSemaphoreInfos[j].semaphore,
+                              (unsigned long long)si->pSignalSemaphoreInfos[j].value,
+                              (unsigned)si->pSignalSemaphoreInfos[j].stageMask);
+        }
+    }
+    return _tawc_real_vkQueueSubmit2 ? _tawc_real_vkQueueSubmit2(queue, submitCount, pSubmits, fence)
+                                     : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static void (*_tawc_real_vkDestroySwapchainKHR)(VkDevice, VkSwapchainKHR,
+                                                const VkAllocationCallbacks *);
+
+void vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
+                           const VkAllocationCallbacks *pAllocator)
+{
+    if (!_tawc_real_vkDestroySwapchainKHR)
+        _tawc_real_vkDestroySwapchainKHR = (void (*)(VkDevice, VkSwapchainKHR,
+                                                          const VkAllocationCallbacks *))
+            tawc_real_proc("vkDestroySwapchainKHR", NULL, device);
+    tawc_vk_trace("vkDestroySwapchainKHR dev=%p sc=%p",
+                  (void *)(uintptr_t)device, (void *)(uintptr_t)swapchain);
+    if (_tawc_real_vkDestroySwapchainKHR)
+        _tawc_real_vkDestroySwapchainKHR(device, swapchain, pAllocator);
+}
+
+static VkResult (*_tawc_real_vkGetSwapchainImagesKHR)(VkDevice, VkSwapchainKHR,
+                                                      uint32_t *, VkImage *);
+
+VkResult vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain,
+                                 uint32_t *pSwapchainImageCount, VkImage *pSwapchainImages)
+{
+    if (!_tawc_real_vkGetSwapchainImagesKHR)
+        _tawc_real_vkGetSwapchainImagesKHR = (VkResult (*)(VkDevice, VkSwapchainKHR,
+                                                              uint32_t *, VkImage *))
+            tawc_real_proc("vkGetSwapchainImagesKHR", NULL, device);
+    if (!_tawc_real_vkGetSwapchainImagesKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t before = pSwapchainImageCount ? *pSwapchainImageCount : 0;
+    VkResult r = _tawc_real_vkGetSwapchainImagesKHR(device, swapchain,
+                                                    pSwapchainImageCount, pSwapchainImages);
+    tawc_vk_trace("vkGetSwapchainImagesKHR dev=%p sc=%p inCount=%u -> %d count=%u images=%p",
+                  (void *)(uintptr_t)device, (void *)(uintptr_t)swapchain, before,
+                  (int)r, pSwapchainImageCount ? *pSwapchainImageCount : 0,
+                  (void *)pSwapchainImages);
+    return r;
+}
+
+static VkResult (*_tawc_real_vkAcquireNextImageKHR)(VkDevice, VkSwapchainKHR,
+                                                    uint64_t, VkSemaphore,
+                                                    VkFence, uint32_t *);
+
+VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
+                               uint64_t timeout, VkSemaphore semaphore,
+                               VkFence fence, uint32_t *pImageIndex)
+{
+    if (!_tawc_real_vkAcquireNextImageKHR)
+        _tawc_real_vkAcquireNextImageKHR = (VkResult (*)(VkDevice, VkSwapchainKHR,
+                                                            uint64_t, VkSemaphore,
+                                                            VkFence, uint32_t *))
+            tawc_real_proc("vkAcquireNextImageKHR", NULL, device);
+    if (!_tawc_real_vkAcquireNextImageKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    tawc_vk_trace("vkAcquireNextImageKHR dev=%p sc=%p timeout=%llu sem=%p fence=%p",
+                  (void *)(uintptr_t)device, (void *)(uintptr_t)swapchain,
+                  (unsigned long long)timeout, (void *)(uintptr_t)semaphore,
+                  (void *)(uintptr_t)fence);
+    VkResult r = _tawc_real_vkAcquireNextImageKHR(device, swapchain, timeout,
+                                                  semaphore, fence, pImageIndex);
+    tawc_vk_trace("vkAcquireNextImageKHR -> %d idx=%u", (int)r,
+                  pImageIndex ? *pImageIndex : 0);
+    return r;
+}
+
+static VkResult (*_tawc_real_vkQueuePresentKHR)(VkQueue,
+                                                const VkPresentInfoKHR *);
+
+VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
+{
+    if (!_tawc_real_vkQueuePresentKHR)
+        _tawc_real_vkQueuePresentKHR = (VkResult (*)(VkQueue,
+                                                        const VkPresentInfoKHR *))
+            tawc_real_proc("vkQueuePresentKHR", NULL, (VkDevice)NULL);
+    if (!_tawc_real_vkQueuePresentKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (tawc_vk_trace_enabled()) {
+        tawc_vk_trace("vkQueuePresentKHR queue=%p swaps=%u waits=%u",
+                      (void *)(uintptr_t)queue, pPresentInfo->swapchainCount,
+                      pPresentInfo->waitSemaphoreCount);
+        tawc_trace_semaphores("  wait", pPresentInfo->waitSemaphoreCount,
+                              pPresentInfo->pWaitSemaphores);
+        for (uint32_t i = 0; i < pPresentInfo->swapchainCount && i < 4; i++)
+            tawc_vk_trace("  swap[%u] sc=%p idx=%u", i,
+                          (void *)(uintptr_t)pPresentInfo->pSwapchains[i],
+                          pPresentInfo->pImageIndices[i]);
+    }
+    VkResult r = _tawc_real_vkQueuePresentKHR(queue, pPresentInfo);
+    tawc_vk_trace("vkQueuePresentKHR -> %d", (int)r);
+    return r;
+}
+
+static VkResult (*_tawc_real_vkGetPhysicalDeviceSurfaceFormatsKHR)(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t *, VkSurfaceFormatKHR *);
+
+VkResult vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
+                                              VkSurfaceKHR surface,
+                                              uint32_t *pSurfaceFormatCount,
+                                              VkSurfaceFormatKHR *pSurfaceFormats)
+{
+    if (!_tawc_real_vkGetPhysicalDeviceSurfaceFormatsKHR)
+        _tawc_real_vkGetPhysicalDeviceSurfaceFormatsKHR =
+            (VkResult (*)(VkPhysicalDevice, VkSurfaceKHR, uint32_t *,
+                              VkSurfaceFormatKHR *))
+            tawc_real_proc("vkGetPhysicalDeviceSurfaceFormatsKHR", NULL, NULL);
+    if (!_tawc_real_vkGetPhysicalDeviceSurfaceFormatsKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = _tawc_real_vkGetPhysicalDeviceSurfaceFormatsKHR(
+        physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
+    if (tawc_vk_trace_enabled()) {
+        tawc_vk_trace("vkGetPhysicalDeviceSurfaceFormatsKHR -> %d count=%u",
+                      (int)r, pSurfaceFormatCount ? *pSurfaceFormatCount : 0);
+        if (pSurfaceFormats)
+            for (uint32_t i = 0; i < *pSurfaceFormatCount && i < 16; i++)
+                tawc_vk_trace("  format[%u]=%d colorSpace=%d", i,
+                              (int)pSurfaceFormats[i].format,
+                              (int)pSurfaceFormats[i].colorSpace);
+    }
+    return r;
+}
+#endif /* WANT_WAYLAND || WANT_X11 */
+
 VULKAN_IDLOAD(vkCreateDevice);
 VULKAN_IDLOAD(vkDestroyDevice);
 VULKAN_IDLOAD(vkEnumerateDeviceExtensionProperties);
 VULKAN_IDLOAD(vkEnumerateInstanceLayerProperties);
 VULKAN_IDLOAD(vkEnumerateDeviceLayerProperties);
 VULKAN_IDLOAD(vkGetDeviceQueue);
-VULKAN_IDLOAD(vkQueueSubmit);
 VULKAN_IDLOAD(vkQueueWaitIdle);
 VULKAN_IDLOAD(vkDeviceWaitIdle);
 VULKAN_IDLOAD(vkAllocateMemory);
@@ -438,7 +759,6 @@ VULKAN_IDLOAD(vkCmdResetEvent2);
 VULKAN_IDLOAD(vkCmdWaitEvents2);
 VULKAN_IDLOAD(vkCmdPipelineBarrier2);
 VULKAN_IDLOAD(vkCmdWriteTimestamp2);
-VULKAN_IDLOAD(vkQueueSubmit2);
 VULKAN_IDLOAD(vkCmdCopyBuffer2);
 VULKAN_IDLOAD(vkCmdCopyImage2);
 VULKAN_IDLOAD(vkCmdCopyBufferToImage2);
@@ -467,7 +787,6 @@ VULKAN_IDLOAD(vkGetDeviceImageMemoryRequirements);
 VULKAN_IDLOAD(vkGetDeviceImageSparseMemoryRequirements);
 #endif
 VULKAN_IDLOAD(vkGetPhysicalDeviceSurfaceSupportKHR);
-VULKAN_IDLOAD(vkGetPhysicalDeviceSurfaceFormatsKHR);
 VULKAN_IDLOAD(vkGetPhysicalDeviceSurfacePresentModesKHR);
 
 #if defined(WANT_WAYLAND) || defined(WANT_X11)
@@ -497,16 +816,35 @@ VkResult vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* p
         _real_vkCreateSwapchainKHR = (VkResult (*)(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*))
             android_dlsym(vulkan_handle, "vkCreateSwapchainKHR");
     }
-    return _real_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    if (tawc_vk_trace_enabled()) {
+        tawc_vk_trace("vkCreateSwapchainKHR dev=%p format=%d colorSpace=%d extent=%ux%u min=%u layers=%u usage=0x%x sharing=%d flags=0x%x transform=0x%x alpha=0x%x mode=%d clipped=%d old=%p",
+                      (void *)(uintptr_t)device, (int)pCreateInfo->imageFormat,
+                      (int)pCreateInfo->imageColorSpace, pCreateInfo->imageExtent.width,
+                      pCreateInfo->imageExtent.height, pCreateInfo->minImageCount,
+                      pCreateInfo->imageArrayLayers, (unsigned)pCreateInfo->imageUsage,
+                      (int)pCreateInfo->imageSharingMode, (unsigned)pCreateInfo->flags,
+                      (unsigned)pCreateInfo->preTransform, (unsigned)pCreateInfo->compositeAlpha,
+                      (int)pCreateInfo->presentMode, (int)pCreateInfo->clipped,
+                      (void *)(uintptr_t)pCreateInfo->oldSwapchain);
+        const VkBaseInStructure *b = (const VkBaseInStructure *)pCreateInfo->pNext;
+        while (b) {
+            if (b->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                const VkImageFormatListCreateInfo *fl = (const VkImageFormatListCreateInfo *)b;
+                for (uint32_t i = 0; i < fl->viewFormatCount && i < 8; i++)
+                    tawc_vk_trace("  viewFormat[%u]=%d", i, (int)fl->pViewFormats[i]);
+            }
+            b = b->pNext;
+        }
+    }
+    VkResult r = _real_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    tawc_vk_trace("vkCreateSwapchainKHR -> %d sc=%p", (int)r,
+                  pSwapchain ? (void *)(uintptr_t)*pSwapchain : NULL);
+    return r;
 }
 #else
 VULKAN_IDLOAD(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
 VULKAN_IDLOAD(vkCreateSwapchainKHR);
 #endif
-VULKAN_IDLOAD(vkDestroySwapchainKHR);
-VULKAN_IDLOAD(vkGetSwapchainImagesKHR);
-VULKAN_IDLOAD(vkAcquireNextImageKHR);
-VULKAN_IDLOAD(vkQueuePresentKHR);
 VULKAN_IDLOAD(vkGetDeviceGroupPresentCapabilitiesKHR);
 VULKAN_IDLOAD(vkGetDeviceGroupSurfacePresentModesKHR);
 VULKAN_IDLOAD(vkGetPhysicalDevicePresentRectanglesKHR);

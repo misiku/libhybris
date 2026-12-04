@@ -106,4 +106,9 @@ private:
 	static int _cancelBuffer(struct ANativeWindow *window, ANativeWindowBuffer *buffer, int fenceFd);
 };
 
+/* TAWC_VK_TRACE: env-gated ANativeWindow call tracing used to compare
+ * native Vulkan clients with Zink/GL clients. */
+int tawc_win_trace_enabled();
+void tawc_win_trace(const char *fmt, ...);
+
 #endif
