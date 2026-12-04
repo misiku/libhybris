@@ -21,11 +21,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
-#include "ws.h"
+/* WANT_X11 comes from the autotools config; include it before the
+ * Vulkan headers so the platform macros below can be selected. */
+#include "config.h"
 
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #define VK_USE_PLATFORM_WAYLAND_KHR 1
+#ifdef WANT_X11
+#define VK_USE_PLATFORM_XCB_KHR 1
+#define VK_USE_PLATFORM_XLIB_KHR 1
+#endif
+
+#include "ws.h"
+
 extern "C" {
 #include <vulkanplatformcommon.h>
 };
@@ -37,6 +47,16 @@ extern "C" {
 }
 
 #include <vulkan/vulkan.h>
+
+#ifdef WANT_X11
+extern "C" {
+#include <xcb/xcb.h>
+#include <X11/Xlib.h>
+#include <X11/Xlib-xcb.h>
+}
+#include "vulkanplatform_x11.h"
+#include "x11_window.h"
+#endif
 
 #include <hybris/gralloc/gralloc.h>
 #include <hybris/common/binding.h>
@@ -54,43 +74,58 @@ struct WaylandDisplay {
     wl_display *wl_dpy_wrapper;
 };
 
+enum SurfaceKind {
+    SK_WAYLAND,
+#ifdef WANT_X11
+    SK_XCB,
+    SK_XLIB,
+#endif
+};
+
+struct SurfaceEntry {
+    enum SurfaceKind kind;
+    struct WaylandDisplay *wdpy;              /* SK_WAYLAND */
+#ifdef WANT_X11
+    struct tawc_vk_x11_surface *x11;          /* SK_XCB / SK_XLIB */
+#endif
+};
+
 static bool init_done = false;
 
-/* Keep track of active Vulkan window surfaces */
-static std::map<VkSurfaceKHR,struct WaylandDisplay *> _surface_window_map;
+/* Keep track of active Vulkan window surfaces. */
+static std::map<VkSurfaceKHR, struct SurfaceEntry> _surface_map;
 
-int vulkan_wayland_has_mapping(VkSurfaceKHR surface)
+static bool surface_has_mapping(VkSurfaceKHR surface)
 {
-    return (_surface_window_map.find(surface) != _surface_window_map.end());
+    return _surface_map.find(surface) != _surface_map.end();
 }
 
-void vulkan_wayland_push_mapping(VkSurfaceKHR surface, struct WaylandDisplay *wdpy)
+static void surface_push_mapping(VkSurfaceKHR surface,
+                                 const struct SurfaceEntry &entry)
 {
-    assert(!vulkan_wayland_has_mapping(surface));
-
-    _surface_window_map[surface] = wdpy;
+    assert(!surface_has_mapping(surface));
+    _surface_map[surface] = entry;
 }
 
-struct WaylandDisplay *vulkan_wayland_pop_mapping(VkSurfaceKHR surface)
+static bool surface_pop_mapping(VkSurfaceKHR surface,
+                                struct SurfaceEntry *out)
 {
-    std::map<VkSurfaceKHR, struct WaylandDisplay *>::iterator it;
-    it = _surface_window_map.find(surface);
-
-    /* Caller must check with vulkan_helper_has_mapping() before */
-    assert(it != _surface_window_map.end());
-
-    struct WaylandDisplay *result = it->second;
-    _surface_window_map.erase(it);
-    return result;
+    std::map<VkSurfaceKHR, struct SurfaceEntry>::iterator it =
+        _surface_map.find(surface);
+    if (it == _surface_map.end())
+        return false;
+    *out = it->second;
+    _surface_map.erase(it);
+    return true;
 }
 
-struct WaylandDisplay *vulkan_wayland_get_mapping(VkSurfaceKHR surface)
+static struct SurfaceEntry *surface_get_mapping(VkSurfaceKHR surface)
 {
-    std::map<VkSurfaceKHR, struct WaylandDisplay *>::iterator it;
-    it = _surface_window_map.find(surface);
-    if (it == _surface_window_map.end())
+    std::map<VkSurfaceKHR, struct SurfaceEntry>::iterator it =
+        _surface_map.find(surface);
+    if (it == _surface_map.end())
         return NULL;
-    return it->second;
+    return &it->second;
 }
 
 static VkResult (*_vkCreateAndroidSurfaceKHR)(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) = NULL;
@@ -161,51 +196,119 @@ static VkResult waylandws_vkEnumerateInstanceExtensionProperties(const char* pLa
             (*_vkGetInstanceProcAddr)(NULL, "vkEnumerateInstanceExtensionProperties");
     }
 
-    res = (*_vkEnumerateInstanceExtensionProperties)(pLayerName, pPropertyCount, pProperties);
-    if (res == VK_SUCCESS && *pPropertyCount > 0 && pProperties != NULL) {
-        // Find and replace Android surface extension with wayland surface extension
-        uint32_t i;
-        for (i = 0; i < *pPropertyCount; i++) {
-            if (strcmp(pProperties[i].extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) == 0) {
-                strncpy(pProperties[i].extensionName, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, VK_MAX_EXTENSION_NAME_SIZE);
-            }
-        }
+    /* Layers are not translated. */
+    if (pLayerName != NULL)
+        return (*_vkEnumerateInstanceExtensionProperties)(pLayerName, pPropertyCount, pProperties);
+
+    uint32_t vendor_count = 0;
+    res = (*_vkEnumerateInstanceExtensionProperties)(NULL, &vendor_count, NULL);
+    if (res != VK_SUCCESS)
+        return res;
+
+    std::vector<VkExtensionProperties> vendor(vendor_count);
+    if (vendor_count > 0) {
+        uint32_t n = vendor_count;
+        res = (*_vkEnumerateInstanceExtensionProperties)(NULL, &n, vendor.data());
+        if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+            return res;
+        vendor.resize(n);
     }
-    return res;
+
+    /* The vendor only knows VK_KHR_android_surface. Rename it to wayland
+     * and append the X11 surface extensions this platform implements. */
+    std::vector<VkExtensionProperties> list;
+    list.reserve(vendor.size() + 3);
+    bool have_wayland = false;
+#ifdef WANT_X11
+    bool have_xcb = false;
+    bool have_xlib = false;
+#endif
+    for (size_t i = 0; i < vendor.size(); i++) {
+        VkExtensionProperties e = vendor[i];
+        if (strcmp(e.extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) == 0) {
+            memset(e.extensionName, 0, sizeof(e.extensionName));
+            strncpy(e.extensionName, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+                    VK_MAX_EXTENSION_NAME_SIZE - 1);
+        }
+        if (strcmp(e.extensionName, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME) == 0) {
+            have_wayland = true;
+        }
+#ifdef WANT_X11
+        else if (strcmp(e.extensionName, VK_KHR_XCB_SURFACE_EXTENSION_NAME) == 0) {
+            have_xcb = true;
+        } else if (strcmp(e.extensionName, VK_KHR_XLIB_SURFACE_EXTENSION_NAME) == 0) {
+            have_xlib = true;
+        }
+#endif
+        list.push_back(e);
+    }
+    auto append = [&list](const char *name) {
+        VkExtensionProperties e;
+        memset(&e, 0, sizeof(e));
+        strncpy(e.extensionName, name, VK_MAX_EXTENSION_NAME_SIZE - 1);
+        e.specVersion = 6;
+        list.push_back(e);
+    };
+    if (!have_wayland)
+        append(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+#ifdef WANT_X11
+    if (!have_xcb)
+        append(VK_KHR_XCB_SURFACE_EXTENSION_NAME);
+    if (!have_xlib)
+        append(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
+#endif
+
+    if (pProperties == NULL) {
+        *pPropertyCount = (uint32_t)list.size();
+        return VK_SUCCESS;
+    }
+
+    uint32_t capacity = *pPropertyCount;
+    uint32_t written = std::min(capacity, (uint32_t)list.size());
+    if (written > 0)
+        memcpy(pProperties, list.data(), written * sizeof(VkExtensionProperties));
+    *pPropertyCount = written;
+    return written < (uint32_t)list.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VkResult waylandws_vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
 {
     VkInstanceCreateInfo createInfo = *pCreateInfo;
     VkResult result;
-    // Temporary array to replace wayland surface extension with Android surface extension
-    char **enabledExtensions = (char **)malloc(pCreateInfo->enabledExtensionCount * sizeof(char *));
-    uint32_t i;
 
     if (_vkCreateInstance == NULL) {
         _vkCreateInstance = (VkResult (*)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *))
             (*_vkGetInstanceProcAddr)(NULL, "vkCreateInstance");
     }
 
-    for (i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
-        enabledExtensions[i] = (char *)malloc(VK_MAX_EXTENSION_NAME_SIZE * sizeof(char));
-        if (strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME) == 0) {
-            strncpy(enabledExtensions[i], VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, VK_MAX_EXTENSION_NAME_SIZE);
-        } else {
-            strncpy(enabledExtensions[i], pCreateInfo->ppEnabledExtensionNames[i], VK_MAX_EXTENSION_NAME_SIZE);
+    /* The vendor instance only knows VK_KHR_android_surface: drop every
+     * platform surface extension the app enabled and add android once. */
+    std::vector<const char *> enabled;
+    enabled.reserve(pCreateInfo->enabledExtensionCount + 1);
+    bool want_android = false;
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+        const char *name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (strcmp(name, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) == 0 ||
+            strcmp(name, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME) == 0) {
+            want_android = true;
+            continue;
         }
+#ifdef WANT_X11
+        if (strcmp(name, VK_KHR_XCB_SURFACE_EXTENSION_NAME) == 0 ||
+            strcmp(name, VK_KHR_XLIB_SURFACE_EXTENSION_NAME) == 0) {
+            want_android = true;
+            continue;
+        }
+#endif
+        enabled.push_back(name);
     }
-    createInfo.ppEnabledExtensionNames = enabledExtensions;
+    if (want_android)
+        enabled.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    createInfo.enabledExtensionCount = (uint32_t)enabled.size();
+    createInfo.ppEnabledExtensionNames =
+        enabled.empty() ? NULL : enabled.data();
 
-    // Call actual vkCreateInstance
     result = (*_vkCreateInstance)(&createInfo, pAllocator, pInstance);
-
-    // Free temporary array
-    for (i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
-        free(enabledExtensions[i]);
-    }
-    free(enabledExtensions);
-
     return result;
 }
 
@@ -262,7 +365,10 @@ static VkResult waylandws_vkCreateWaylandSurfaceKHR(VkInstance instance,
 
     if (result == VK_SUCCESS) {
         wdpy->window = win;
-        vulkan_wayland_push_mapping(*pSurface, wdpy);
+        struct SurfaceEntry entry = {};
+        entry.kind = SK_WAYLAND;
+        entry.wdpy = wdpy;
+        surface_push_mapping(*pSurface, entry);
     } else {
         HYBRIS_ERROR("vkCreateAndroidSurfaceKHR failed");
         win->common.decRef(&win->common);
@@ -278,22 +384,116 @@ static VkBool32 waylandws_vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhy
     return VK_TRUE;
 }
 
+#ifdef WANT_X11
+static VkResult waylandws_vkCreateXcbSurfaceKHR(VkInstance instance,
+        const void* pCreateInfo, const VkAllocationCallbacks* pAllocator,
+        VkSurfaceKHR* pSurface)
+{
+    const VkXcbSurfaceCreateInfoKHR *ci =
+        (const VkXcbSurfaceCreateInfoKHR *)pCreateInfo;
+    if (!ci || !pSurface || !ci->connection)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (_vkCreateAndroidSurfaceKHR == NULL) {
+        _vkCreateAndroidSurfaceKHR = (VkResult (*)(VkInstance, const VkAndroidSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *))
+            (*_vkGetInstanceProcAddr)(instance, "vkCreateAndroidSurfaceKHR");
+    }
+    if (!_vkCreateAndroidSurfaceKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    struct tawc_vk_x11_surface *x11 = NULL;
+    VkResult result = tawc_vk_x11_create(ci->connection, ci->window, instance,
+                                         _vkCreateAndroidSurfaceKHR, pAllocator,
+                                         pSurface, &x11);
+    if (result == VK_SUCCESS) {
+        struct SurfaceEntry entry = {};
+        entry.kind = SK_XCB;
+        entry.x11 = x11;
+        surface_push_mapping(*pSurface, entry);
+    }
+    return result;
+}
+
+static VkResult waylandws_vkCreateXlibSurfaceKHR(VkInstance instance,
+        const void* pCreateInfo, const VkAllocationCallbacks* pAllocator,
+        VkSurfaceKHR* pSurface)
+{
+    const VkXlibSurfaceCreateInfoKHR *ci =
+        (const VkXlibSurfaceCreateInfoKHR *)pCreateInfo;
+    if (!ci || !pSurface || !ci->dpy)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    xcb_connection_t *conn = XGetXCBConnection(ci->dpy);
+    if (!conn) {
+        HYBRIS_ERROR("vulkan-x11: XGetXCBConnection failed");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    if (_vkCreateAndroidSurfaceKHR == NULL) {
+        _vkCreateAndroidSurfaceKHR = (VkResult (*)(VkInstance, const VkAndroidSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *))
+            (*_vkGetInstanceProcAddr)(instance, "vkCreateAndroidSurfaceKHR");
+    }
+    if (!_vkCreateAndroidSurfaceKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    struct tawc_vk_x11_surface *x11 = NULL;
+    VkResult result = tawc_vk_x11_create(conn, (xcb_window_t)ci->window,
+                                         instance, _vkCreateAndroidSurfaceKHR,
+                                         pAllocator, pSurface, &x11);
+    if (result == VK_SUCCESS) {
+        struct SurfaceEntry entry = {};
+        entry.kind = SK_XLIB;
+        entry.x11 = x11;
+        surface_push_mapping(*pSurface, entry);
+    }
+    return result;
+}
+
+static VkBool32 waylandws_vkGetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, void* connection, uint32_t visual_id)
+{
+    (void)physicalDevice; (void)queueFamilyIndex; (void)connection; (void)visual_id;
+    return VK_TRUE;
+}
+
+static VkBool32 waylandws_vkGetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, void* dpy, unsigned long visualID)
+{
+    (void)physicalDevice; (void)queueFamilyIndex; (void)dpy; (void)visualID;
+    return VK_TRUE;
+}
+#endif /* WANT_X11 */
+
 static void waylandws_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator)
 {
-    if (vulkan_wayland_has_mapping(surface)) {
-        WaylandDisplay *wdpy = (WaylandDisplay *)vulkan_wayland_pop_mapping(surface);
-        WaylandNativeWindow *window = (WaylandNativeWindow *)wdpy->window;
-
-        if (_vkDestroySurfaceKHR == NULL) {
+    if (_vkDestroySurfaceKHR == NULL) {
+        if (_vkGetInstanceProcAddr)
             _vkDestroySurfaceKHR = (PFN_vkVoidFunction (*)(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks *))
                 (*_vkGetInstanceProcAddr)(instance, "vkDestroySurfaceKHR");
-        }
+    }
 
+    struct SurfaceEntry entry;
+    if (!surface_pop_mapping(surface, &entry)) {
+        /* Not one of ours (e.g. an android surface created directly);
+         * forward instead of leaking. */
+        if (_vkDestroySurfaceKHR)
+            _vkDestroySurfaceKHR(instance, surface, pAllocator);
+        return;
+    }
+
+    if (entry.kind == SK_WAYLAND) {
+        WaylandNativeWindow *window = entry.wdpy->window;
         window->destroyWlEGLWindow();
         window->common.decRef(&window->common);
-        _vkDestroySurfaceKHR(instance, surface, pAllocator);
-        freeWaylandDisplay(wdpy);
+        if (_vkDestroySurfaceKHR)
+            _vkDestroySurfaceKHR(instance, surface, pAllocator);
+        freeWaylandDisplay(entry.wdpy);
     }
+#ifdef WANT_X11
+    else {
+        tawc_vk_x11_destroy(entry.x11);
+        if (_vkDestroySurfaceKHR)
+            _vkDestroySurfaceKHR(instance, surface, pAllocator);
+    }
+#endif
 }
 
 extern "C" void waylandws_vkSetInstanceProcAddrFunc(PFN_vkVoidFunction addr)
@@ -304,6 +504,29 @@ extern "C" void waylandws_vkSetInstanceProcAddrFunc(PFN_vkVoidFunction addr)
 
 static void waylandws_patchSurfaceCapabilities(VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities)
 {
+    struct SurfaceEntry *entry = surface_get_mapping(surface);
+#ifdef WANT_X11
+    if (entry && (entry->kind == SK_XCB || entry->kind == SK_XLIB)) {
+        /* X11 owns the window size: report the real geometry so the
+         * client builds a matching swapchain. */
+        uint32_t w = 1, h = 1;
+        tawc_vk_x11_query_size(entry->x11, &w, &h);
+        pSurfaceCapabilities->currentExtent.width = w;
+        pSurfaceCapabilities->currentExtent.height = h;
+        if (pSurfaceCapabilities->minImageExtent.width > w)
+            pSurfaceCapabilities->minImageExtent.width = w;
+        if (pSurfaceCapabilities->minImageExtent.height > h)
+            pSurfaceCapabilities->minImageExtent.height = h;
+        if (pSurfaceCapabilities->maxImageExtent.width < w)
+            pSurfaceCapabilities->maxImageExtent.width = w;
+        if (pSurfaceCapabilities->maxImageExtent.height < h)
+            pSurfaceCapabilities->maxImageExtent.height = h;
+        return;
+    }
+#else
+    (void)entry;
+#endif
+
     // Vulkan spec for Wayland: currentExtent should be undefined (0xFFFFFFFF),
     // letting the app choose its own size via vkCreateSwapchainKHR.
     // prepareSwapchain will resize the WaylandNativeWindow to match.
@@ -318,15 +541,22 @@ static void waylandws_patchSurfaceCapabilities(VkSurfaceKHR surface, VkSurfaceCa
 
 static void waylandws_prepareSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo)
 {
-    struct WaylandDisplay *wdpy = vulkan_wayland_get_mapping(pCreateInfo->surface);
-    if (!wdpy)
+    struct SurfaceEntry *entry = surface_get_mapping(pCreateInfo->surface);
+    if (!entry)
         return;
 
     unsigned int width = pCreateInfo->imageExtent.width;
     unsigned int height = pCreateInfo->imageExtent.height;
-    if (width > 0 && height > 0) {
-        wdpy->window->resize(width, height);
+
+    if (entry->kind == SK_WAYLAND) {
+        if (entry->wdpy && width > 0 && height > 0)
+            entry->wdpy->window->resize(width, height);
+        return;
     }
+#ifdef WANT_X11
+    if (entry->x11 && width > 0 && height > 0)
+        tawc_vk_x11_set_buffers_dimensions(entry->x11, width, height);
+#endif
 }
 
 struct ws_module ws_module_info = {
@@ -340,4 +570,10 @@ struct ws_module ws_module_info = {
     waylandws_patchSurfaceCapabilities,
     waylandws_prepareSwapchain,
     waylandws_vkSetInstanceProcAddrFunc,
+#ifdef WANT_X11
+    waylandws_vkCreateXcbSurfaceKHR,
+    waylandws_vkGetPhysicalDeviceXcbPresentationSupportKHR,
+    waylandws_vkCreateXlibSurfaceKHR,
+    waylandws_vkGetPhysicalDeviceXlibPresentationSupportKHR,
+#endif
 };

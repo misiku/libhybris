@@ -82,11 +82,14 @@ VkBool32 ws_vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice ph
     _init_ws();
     return ws->vkGetPhysicalDeviceWaylandPresentationSupportKHR(physicalDevice, queueFamilyIndex, display);
 }
+#endif
 
+#if defined(WANT_WAYLAND) || defined(WANT_X11)
 void ws_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator)
 {
     _init_ws();
-    ws->vkDestroySurfaceKHR(instance, surface, pAllocator);
+    if (ws->vkDestroySurfaceKHR)
+        ws->vkDestroySurfaceKHR(instance, surface, pAllocator);
 }
 
 void ws_patchSurfaceCapabilities(VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities)
@@ -101,6 +104,46 @@ void ws_prepareSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo)
     _init_ws();
     if (ws->prepareSwapchain)
         ws->prepareSwapchain(pCreateInfo);
+}
+#endif
+
+#ifdef WANT_X11
+VkResult ws_vkCreateXcbSurfaceKHR(VkInstance instance,
+        const void* pCreateInfo,
+        const VkAllocationCallbacks* pAllocator,
+        VkSurfaceKHR* pSurface)
+{
+    _init_ws();
+    if (!ws->vkCreateXcbSurfaceKHR)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return ws->vkCreateXcbSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
+}
+
+VkBool32 ws_vkGetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, void* connection, uint32_t visual_id)
+{
+    _init_ws();
+    if (!ws->vkGetPhysicalDeviceXcbPresentationSupportKHR)
+        return VK_FALSE;
+    return ws->vkGetPhysicalDeviceXcbPresentationSupportKHR(physicalDevice, queueFamilyIndex, connection, visual_id);
+}
+
+VkResult ws_vkCreateXlibSurfaceKHR(VkInstance instance,
+        const void* pCreateInfo,
+        const VkAllocationCallbacks* pAllocator,
+        VkSurfaceKHR* pSurface)
+{
+    _init_ws();
+    if (!ws->vkCreateXlibSurfaceKHR)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return ws->vkCreateXlibSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
+}
+
+VkBool32 ws_vkGetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, void* dpy, unsigned long visualID)
+{
+    _init_ws();
+    if (!ws->vkGetPhysicalDeviceXlibPresentationSupportKHR)
+        return VK_FALSE;
+    return ws->vkGetPhysicalDeviceXlibPresentationSupportKHR(physicalDevice, queueFamilyIndex, dpy, visualID);
 }
 #endif
 
