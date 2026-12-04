@@ -31,8 +31,10 @@
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "logging.h"
 #include <vulkanhybris.h>
@@ -150,6 +152,73 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
     return NO_ERROR;
 }
 
+static long elapsedMs(const struct timespec &t0)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - t0.tv_sec) * 1000 +
+           (now.tv_nsec - t0.tv_nsec) / 1000000;
+}
+
+/* Wait for the callback requested by the previous present, but never
+ * longer than timeout_ms. A compositor may legally withhold frame
+ * callbacks (it stops ticking while the host is not visible), and an
+ * unbounded dispatch here blocks the client inside present. On timeout
+ * the callback is dropped and presenting continues: wl_buffer.release,
+ * not this callback, is what frees the buffer.
+ *
+ * Called with the window mutex held; other readQueue callers take the
+ * same mutex, so this thread is the only one dispatching wl_queue. */
+int WaylandNativeWindow::waitForFrameCallback(int timeout_ms)
+{
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (readQueue(false) < 0)
+            return -1;
+        if (!this->frame_callback)
+            return 0;
+
+        long elapsed = elapsedMs(t0);
+        if (elapsed >= timeout_ms) {
+            HYBRIS_WARN("wayland-platform: no frame callback within %d ms; "
+                        "presenting without pacing", timeout_ms);
+            wl_callback_destroy(this->frame_callback);
+            this->frame_callback = NULL;
+            return 0;
+        }
+
+        if (wl_display_prepare_read_queue(m_display, wl_queue) != 0) {
+            /* Another thread owns the display read. Let it make progress;
+             * its read wakes on whatever the compositor sends next. */
+            if (wl_display_dispatch_queue_pending(m_display, wl_queue) < 0)
+                return -1;
+            struct timespec pause = { 0, 1000000 };
+            nanosleep(&pause, NULL);
+            continue;
+        }
+        wl_display_flush(m_display);
+        struct pollfd pfd;
+        pfd.fd = wl_display_get_fd(m_display);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        long slice = timeout_ms - elapsed;
+        if (slice > 20)
+            slice = 20;
+        int pr = poll(&pfd, 1, (int)slice);
+        if (pr > 0) {
+            if (wl_display_read_events(m_display) < 0)
+                return -1;
+            if (wl_display_dispatch_queue_pending(m_display, wl_queue) < 0)
+                return -1;
+        } else {
+            wl_display_cancel_read(m_display);
+            if (pr < 0 && errno != EINTR)
+                return -1;
+        }
+    }
+}
+
 void WaylandNativeWindow::presentBuffer(WaylandNativeWindowBuffer *wnb)
 {
     int ret = 0;
@@ -159,9 +228,14 @@ void WaylandNativeWindow::presentBuffer(WaylandNativeWindowBuffer *wnb)
 
     ret = readQueue(false);
     if (this->frame_callback) {
-        do {
-            ret = readQueue(true);
-        } while (this->frame_callback && ret != -1);
+        static const char *frame_timeout_env =
+            getenv("HYBRIS_WAYLAND_FRAME_TIMEOUT_MS");
+        int frame_timeout_ms = frame_timeout_env ? atoi(frame_timeout_env) : 150;
+        if (frame_timeout_ms < 0)
+            frame_timeout_ms = 0;
+        if (frame_timeout_ms > 2000)
+            frame_timeout_ms = 2000;
+        ret = waitForFrameCallback(frame_timeout_ms);
     }
     if (ret < 0) {
         HYBRIS_TRACE_END("wayland-platform", "queueBuffer_wait_for_frame_callback", "");

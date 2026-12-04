@@ -87,6 +87,9 @@ private:
     void destroyBuffers();
     void presentBuffer(WaylandNativeWindowBuffer *wnb);
     int readQueue(bool block);
+    /* Bounded wait for `frame_callback`; returns -1 on display error and
+     * 0 on delivery or timeout (the callback is dropped on timeout). */
+    int waitForFrameCallback(int timeout_ms);
 
     std::list<WaylandNativeWindowBuffer *> m_bufList;
     std::list<WaylandNativeWindowBuffer *> fronted;
