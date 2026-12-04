@@ -423,6 +423,9 @@ static VkResult waylandws_vkCreateXlibSurfaceKHR(VkInstance instance,
     if (!ci || !pSurface || !ci->dpy)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    /* Push buffered Xlib requests (XMapWindow, ...) out before the plugin
+     * reads geometry and waits for the compositor's configure. */
+    XFlush(ci->dpy);
     xcb_connection_t *conn = XGetXCBConnection(ci->dpy);
     if (!conn) {
         HYBRIS_ERROR("vulkan-x11: XGetXCBConnection failed");

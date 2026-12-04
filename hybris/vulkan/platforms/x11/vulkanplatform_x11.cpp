@@ -40,6 +40,20 @@ VkResult tawc_vk_x11_create(xcb_connection_t *conn,
                                                   X11_WINDOW_VULKAN);
     window->common.incRef(&window->common);
 
+    /* The compositor configures a mapped X11 toplevel to the host size,
+     * but that configure can land after the client mapped the window and
+     * before it creates its swapchain. Waiting for it keeps the first
+     * swapchain host-sized: no 500x500 flash on xcb clients, and xlib
+     * clients (which stop selecting StructureNotify) follow the resize
+     * too. Windows the WM never resizes just pay the timeout once. */
+    static const char *config_timeout_env = getenv("TAWC_X11_CONFIG_TIMEOUT_MS");
+    int config_timeout_ms = config_timeout_env ? atoi(config_timeout_env) : 750;
+    if (config_timeout_ms < 0)
+        config_timeout_ms = 0;
+    if (config_timeout_ms > 2000)
+        config_timeout_ms = 2000;
+    window->waitForConfiguredSize(w, h, config_timeout_ms);
+
     VkAndroidSurfaceCreateInfoKHR create;
     create.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
     create.pNext = NULL;

@@ -88,6 +88,15 @@ public:
      * the current geometry (falls back to the cached value). */
     void queryWindowSize(unsigned int *width, unsigned int *height);
 
+    /* Vulkan only: wait up to timeout_ms for a compositor resize that
+     * lands after the window was mapped but before the client creates its
+     * swapchain. `base_w`/`base_h` are the geometry read before this
+     * window was constructed; TAWC-DRI ConfigureNotify only fires on a
+     * real size change, so a change from the baseline is the WM's
+     * configure. Returns true when a new size was observed. */
+    bool waitForConfiguredSize(unsigned int base_w, unsigned int base_h,
+                               int timeout_ms);
+
     virtual int setSwapInterval(int interval);
 
 protected:

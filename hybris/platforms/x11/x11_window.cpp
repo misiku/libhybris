@@ -332,6 +332,74 @@ void X11NativeWindow::queryWindowSize(unsigned int *width,
     if (height) *height = (unsigned int)(h > 0 ? h : 1);
 }
 
+bool X11NativeWindow::waitForConfiguredSize(unsigned int base_w,
+                                            unsigned int base_h,
+                                            int timeout_ms)
+{
+    if (m_mode != X11_WINDOW_VULKAN || !m_events_enabled || !m_conn)
+        return false;
+    if (timeout_ms <= 0)
+        return false;
+
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool saw_change = false;
+    int last_w = (int)base_w;
+    int last_h = (int)base_h;
+    /* The Activity's first SurfaceView size can still include the system
+     * bars, so a second configure to the final size follows within a few
+     * frames. Return only once the size has stopped changing for a
+     * moment, or the startup timeout expires. */
+    const long settle_ms = 120;
+    long last_change_ms = -1;
+    int prev_w = last_w;
+    int prev_h = last_h;
+    for (;;) {
+        lock();
+        drainSpecialEvents();
+        last_w = m_window_width;
+        last_h = m_window_height;
+        unlock();
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed_ms = (now.tv_sec - t0.tv_sec) * 1000 +
+                          (now.tv_nsec - t0.tv_nsec) / 1000000;
+        if (last_w != prev_w || last_h != prev_h) {
+            prev_w = last_w;
+            prev_h = last_h;
+            if ((unsigned)last_w != base_w || (unsigned)last_h != base_h) {
+                saw_change = true;
+                last_change_ms = elapsed_ms;
+            }
+        }
+        if (saw_change && elapsed_ms - last_change_ms >= settle_ms)
+            break;
+        if (xcb_connection_has_error(m_conn))
+            break;
+        if (elapsed_ms >= timeout_ms)
+            break;
+        long slice_ms = timeout_ms - elapsed_ms;
+        if (slice_ms > 10)
+            slice_ms = 10;
+        /* Same short-slice reasoning as dequeueBuffer: another thread
+         * may own the socket read and queue our event internally. */
+        struct pollfd pfd;
+        pfd.fd = xcb_get_file_descriptor(m_conn);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, (int)slice_ms) < 0 && errno != EINTR)
+            break;
+    }
+    if (saw_change) {
+        HYBRIS_INFO("x11-platform: window configured to %dx%d before "
+                    "surface creation", last_w, last_h);
+    } else {
+        HYBRIS_INFO("x11-platform: no configure within %d ms (geometry "
+                    "%dx%d)", timeout_ms, last_w, last_h);
+    }
+    return saw_change;
+}
+
 int X11NativeWindow::setUsage(uint64_t usg)
 {
     usg |= GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE;
