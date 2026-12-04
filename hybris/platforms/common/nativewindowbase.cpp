@@ -24,6 +24,7 @@
 #include "nativewindowbase.h"
 
 #include <string.h>
+#include <stdio.h>
 #include <system/window.h>
 #include <system/graphics.h>
 #include <hardware/gralloc.h>
@@ -105,9 +106,51 @@ ANativeWindowBuffer* BaseNativeWindowBuffer::getNativeBuffer() const
 	return static_cast<ANativeWindowBuffer*>(const_cast<BaseNativeWindowBuffer*>(this));
 }
 
+/* TAWC: safe stubs for ColorOS/OxygenOS' vendor ANativeWindow extension
+ * slots (see the struct comment in android-headers system/window.h).
+ * The vendor libvulkan calls these at +192..224 during swapchain setup.
+ * The first call (+200) gates the rest; returning non-zero skips its
+ * undocumented frame-rate/game tuning. Logged for diagnosis; these run
+ * once per swapchain creation, not per frame. */
+static int _tawc_vendor_ext0(struct ANativeWindow*, int arg)
+{
+	fprintf(stderr, "HYBRIS: vendor ANativeWindow ext0(%d)\n", arg);
+	return 0;
+}
+
+static int _tawc_vendor_ext1(struct ANativeWindow*)
+{
+	fprintf(stderr, "HYBRIS: vendor ANativeWindow ext1 -> skip vendor tuning\n");
+	return 1;
+}
+
+static int _tawc_vendor_ext2(struct ANativeWindow*, int arg)
+{
+	fprintf(stderr, "HYBRIS: vendor ANativeWindow ext2(%d)\n", arg);
+	return 0;
+}
+
+static int _tawc_vendor_ext3(struct ANativeWindow*)
+{
+	fprintf(stderr, "HYBRIS: vendor ANativeWindow ext3\n");
+	return 0;
+}
+
+static int _tawc_vendor_ext4(struct ANativeWindow*)
+{
+	fprintf(stderr, "HYBRIS: vendor ANativeWindow ext4\n");
+	return 0;
+}
+
 BaseNativeWindow::BaseNativeWindow()
 {
 	TRACE("this=%p or A %p", this, (ANativeWindow*)this);
+
+	ANativeWindow::tawc_vendor_ext0 = &_tawc_vendor_ext0;
+	ANativeWindow::tawc_vendor_ext1 = &_tawc_vendor_ext1;
+	ANativeWindow::tawc_vendor_ext2 = &_tawc_vendor_ext2;
+	ANativeWindow::tawc_vendor_ext3 = &_tawc_vendor_ext3;
+	ANativeWindow::tawc_vendor_ext4 = &_tawc_vendor_ext4;
 	// done in ANativeWindow
 	// common.magic = ANDROID_NATIVE_WINDOW_MAGIC;
 	// common.version = sizeof(ANativeWindow);
