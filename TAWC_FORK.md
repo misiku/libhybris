@@ -10,7 +10,7 @@ Provide EGL/GLES access to Android GPU drivers from glibc programs running in a 
 
 ## Patches on top of upstream
 
-Seventeen committed patches on top of [upstream libhybris](https://github.com/libhybris/libhybris), grouped into twelve problem areas, all aimed at making stock (unpatched) Android firmware usable from a glibc chroot.
+Nineteen committed patches on top of [upstream libhybris](https://github.com/libhybris/libhybris), grouped into twelve problem areas, all aimed at making stock (unpatched) Android firmware usable from a glibc chroot.
 
 ### TLS thunk patcher
 
@@ -84,13 +84,17 @@ The bionic Q linker plugin (`hybris/common/q/linker/q.so`, loaded by `libhybris-
 
 ### Vulkan WSI
 
-Three patches for Vulkan clients via `HYBRIS_VULKANPLATFORM=wayland` to display on-screen through a tawc compositor. Verified end-to-end on OnePlus 9 (2026-04-20).
+Five patches for Vulkan clients via `HYBRIS_VULKANPLATFORM=wayland` to display on-screen through a tawc compositor. Verified end-to-end on OnePlus 9 (2026-04-20); the last two were added while bringing up Mesa-Zink on Adreno 830 (2026-12-04).
 
 - **`vulkan: replace IFUNC dispatch with arm64 assembly trampolines, fix NV Cuda build guard`**. Replaces the `gnu_indirect_function` (IFUNC) dispatch for every Vulkan entry point with an arm64 assembly trampoline (`adrp+ldr+br x16`) resolved by a `__attribute__((constructor))`. The IFUNC resolver ran during the dynamic linker's relocation phase and called `android_dlopen()` to load the Android Vulkan driver — this crashes when triggered alongside complex library trees (e.g. GTK4 links `libvulkan.so.1` at build time, pulling the IFUNC resolvers before `android_dlopen` is safe). The constructor defers resolution until after relocation completes. Also stubs `vkCreateXlibSurfaceKHR`, `vkGetPhysicalDeviceXlibPresentationSupportKHR`, `vkCreateXcbSurfaceKHR`, `vkGetPhysicalDeviceXcbPresentationSupportKHR` (return `VK_ERROR_EXTENSION_NOT_PRESENT` / `VK_FALSE`) for clients/libraries (SDL, GLFW) that reference X11/Xcb symbols at link time. Includes a build fix: `#if VK_HEADER_VERSION >= 269` → `#ifdef VK_NV_cuda_kernel_launch` for `vulkan-headers` 1.4.341+ where NV Cuda symbols moved behind their extension macro.
 
 - **`vulkan: wait for GPU fence before presenting buffer to Wayland compositor`**. Moves the `presentBuffer(wnb)` call from *before* the `sync_wait(fenceFd)` to *after* it inside `WaylandNativeWindow::queueBuffer`. Upstream did `wl_surface.attach` + `wl_surface.commit` *before* waiting on the Vulkan fence, which is a correctness bug: Wayland has no per-commit fence mechanism, so once the commit is sent the compositor is free to sample the buffer, and on a fast client or a slow GPU that sample happens before the GPU finishes writing. Swapping the order makes the commit always follow GPU completion.
 
 - **`vulkan: implement Wayland-conformant surface capabilities and swapchain resize`**. The Android driver reports `currentExtent` based on the ANativeWindow's size, which starts at 1×1 (the initial `wl_egl_window_create` size). Vulkan clients that use `currentExtent` for their swapchain image extent create a 1×1 swapchain — invisible on screen. Fix follows the Vulkan spec for Wayland WSI: `patchSurfaceCapabilities` overrides `currentExtent` to `{0xFFFFFFFF, 0xFFFFFFFF}` (undefined — lets the app choose its own size) and raises `maxImageExtent` to 16384. `prepareSwapchain` resizes the `WaylandNativeWindow` to match the app's chosen extent at `vkCreateSwapchainKHR` time, so the Android driver creates correctly-sized buffers. Both `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` and `vkGetPhysicalDeviceSurfaceCapabilities2KHR` are intercepted. `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr` return the wrapped versions so dynamic dispatch also works.
+
+- **`vulkan/platforms/wayland: wait for the android_wlegl global before creating a window`**. `wl_display_dispatch_queue` returns the number of dispatched events, not a completion status, so the old `while (ret == 0 && !wlegl)` loop stopped after the first positive return. If the registry globals arrived in more than one batch, `wlegl` was still NULL when the window was constructed and the first present crashed in `wlbuffer_from_native_handle`. The display-free and surface-create paths now loop while `ret >= 0 && !wlegl`; surface creation fails cleanly with `VK_ERROR_INITIALIZATION_FAILED` if the global never appears.
+
+- **`vulkan: keep the device dispatch interposable; add TAWC_VK_TRACE`**. `vkGetDeviceProcAddr("vkGetDeviceProcAddr")` now returns libhybris's own implementation instead of the Android loader's. Apps that rebuild their device function table from that pointer (e.g. `vkcube`) previously received un-interposed swapchain entry points and bypassed the caps/swapchain wrappers above. Behind `TAWC_VK_TRACE=1`, the WSI entry points (swapchain create/destroy/images/acquire/present/submit) and the Wayland/X11 ANativeWindow query/perform/dequeue/queue calls are traced to stderr; with the variable unset, dispatch is unchanged. This is what rooted out the Adreno windowed-Zink GPU hang (BGRA swapchain format over the vendor WSI's RGBA_8888 AHBs).
 
 ### EGL-on-X11 client platform
 
