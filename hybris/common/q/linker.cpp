@@ -118,6 +118,7 @@ static const char* const kLdGeneratedConfigFilePath = "/usr/lib/hybris-config/ld
 
 #if defined(__LP64__)
 static const char* const kSystemLibDir        = "/system/lib64";
+static const char* const kSystemExtLibDir     = "/system_ext/lib64";
 static const char* const kOdmLibDir           = "/odm/lib64";
 static const char* const kVendorLibDir        = "/vendor/lib64";
 static const char* const kAsanSystemLibDir    = "/data/asan/system/lib64";
@@ -127,6 +128,7 @@ static const char* const kRuntimeApexLibDir   = "/apex/com.android.runtime/lib64
 static const char* const kI18nApexLibDir      = "/apex/com.android.i18n/lib64";
 #else
 static const char* const kSystemLibDir        = "/system/lib";
+static const char* const kSystemExtLibDir     = "/system_ext/lib";
 static const char* const kOdmLibDir           = "/odm/lib";
 static const char* const kVendorLibDir        = "/vendor/lib";
 static const char* const kAsanSystemLibDir    = "/data/asan/system/lib";
@@ -140,6 +142,13 @@ static const char* const kAsanLibDirPrefix = "/data/asan";
 
 static const char* const kDefaultLdPaths[] = {
   kSystemLibDir,
+  // TAWC: system_ext carries vendor graphics deps on some devices
+  // (e.g. MT6989 libgralloc_extra_sys/libgpud_sys, needed by the
+  // vendor EGL/Vulkan blobs). System stays first: the empty default
+  // LD_LIBRARY_PATH is deliberate (f67c6de4) and this only widens the
+  // no-config fallback used when /usr/lib/hybris-config/ld.config.txt
+  // is unavailable.
+  kSystemExtLibDir,
   kOdmLibDir,
   kVendorLibDir,
   kRuntimeApexLibDir,
@@ -150,6 +159,7 @@ static const char* const kDefaultLdPaths[] = {
 static const char* const kAsanDefaultLdPaths[] = {
   kAsanSystemLibDir,
   kSystemLibDir,
+  kSystemExtLibDir,
   kAsanOdmLibDir,
   kOdmLibDir,
   kAsanVendorLibDir,
